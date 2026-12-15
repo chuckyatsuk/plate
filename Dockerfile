@@ -10,7 +10,7 @@ COPY . .
 # CGO off → a static binary that runs on a scratch/alpine base unchanged.
 RUN CGO_ENABLED=0 go build -o /out/plate ./cmd/plate
 
-FROM alpine:3.20
+FROM alpine:3.23
 # ca-certificates for outbound TLS (R2, etc). ffmpeg is NOT installed here — the
 # read-path API does not transcode; the worker image (Phase 2) adds it.
 RUN apk add --no-cache ca-certificates
