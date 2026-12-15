@@ -41,7 +41,7 @@ app = "esf-plate-imgproxy-granted"
 primary_region = "iad"  # same region as the API and the public imgproxy
 
 [build]
-  image = "darthsim/imgproxy:v4.0.15"
+  image = "darthsim/imgproxy:v4.0.27"
 
 [env]
   # Options mode (NOT presets-only) so `exp:` can be parsed — locked to pr+exp.

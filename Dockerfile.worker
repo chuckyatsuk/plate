@@ -9,7 +9,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -o /out/plate ./cmd/plate
 
-FROM alpine:3.20
+FROM alpine:3.23
 # ffmpeg + ca-certificates. The worker shells to ffmpeg/ffprobe for transcodes
 # (spec §5.2); the API image deliberately omits them.
 RUN apk add --no-cache ca-certificates ffmpeg
