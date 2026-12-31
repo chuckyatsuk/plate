@@ -7,6 +7,7 @@ package plate_test
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,8 +20,9 @@ func TestWorkerHeartbeatLoop_BeatsAndCarriesSweep(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var sweepAt *time.Time
-	lastSweep := func() *time.Time { return sweepAt }
+	// Written here, read by the heartbeat goroutine: atomic, or -race flags it.
+	var sweepAt atomic.Pointer[time.Time]
+	lastSweep := func() *time.Time { return sweepAt.Load() }
 
 	done := make(chan struct{})
 	go func() {
@@ -49,7 +51,7 @@ func TestWorkerHeartbeatLoop_BeatsAndCarriesSweep(t *testing.T) {
 
 	// A sweep completes → the next beat carries it.
 	now := time.Now().Truncate(time.Millisecond)
-	sweepAt = &now
+	sweepAt.Store(&now)
 	deadline = time.Now().Add(3 * time.Second)
 	for {
 		wl, _ := st.WorkerLiveness(ctx)

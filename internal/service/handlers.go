@@ -590,22 +590,44 @@ func findRendition(asset plate.Asset, intent plate.Intent) (plate.Rendition, boo
 }
 
 // renditionStateResolution turns a not-ready (or absent) rendition into the
-// honest refusal for the intent the CALLER asked for. Used when a video's image
-// intent depends on the poster rendition: the answer must describe the poster's
-// real state — `not_derived` stays `not_derived`, a failure carries its reason —
-// and only a genuinely pending or absent one says `pending`.
+// honest refusal for the intent the CALLER asked for. It is the ONE place the
+// delivery side decides "is something coming": both the A/V path and a video's
+// image intents (which inherit the poster's state) answer through it.
+//
+// The store's asset read already merges the job queue into the renditions (an
+// intent with a queued or running job reads `pending`; see the store's
+// effectiveRenditionsSQL), so:
+//
+//   - `pending`      → pending: a job is queued or running; polling is right.
+//   - `failed`       → the rendition's own reason.
+//   - `not_derived`  → not_derived.
+//   - absent         → not_derived. No row and no job means no automatic path
+//     will ever produce it (a video's unrequested loop, an image intent of an
+//     audio asset, a video from before posters were queued at ingest). Answering
+//     `pending` here told a poller to wait forever. It stays requestable on
+//     demand, exactly like a skip_derivations intent.
+//
+// EXTENSION RULE: a new RenditionStatus member gets its own case here. The
+// default arm answers `pending` only for a status that is, in fact, pending.
 func renditionStateResolution(intent plate.Intent, rend plate.Rendition, found bool) plate.DeliveryResolution {
+	reason := plate.ReasonCodeNotDerived
 	if found {
 		switch rend.Status {
-		case plate.RenditionStatusNotDerived:
-			reason := plate.ReasonCodeNotDerived
-			return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &reason}
+		case plate.RenditionStatus("pending"):
+			reason = plate.ReasonCodePending
 		case plate.RenditionStatus("failed"):
-			return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: rend.Reason}
+			if rend.Reason != nil {
+				return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: rend.Reason}
+			}
+			reason = plate.ReasonCodeFailed
+		case plate.RenditionStatusNotDerived:
+			reason = plate.ReasonCodeNotDerived
+		default:
+			// An unknown status never claims something is coming.
+			reason = plate.ReasonCodeNotDerived
 		}
 	}
-	pending := plate.ReasonCodePending
-	return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &pending}
+	return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &reason}
 }
 
 func imagePreset(intent plate.Intent, device plate.DeviceClass, srcW, srcH *int32) string {
@@ -675,7 +697,9 @@ func fitOutputDims(srcW, srcH *int32, preset string) (w, h int32, ok bool) {
 //     class selects the decoded-memory-clamped preset (imagePreset).
 //   - A/V intents (loop/detail): require a rendition. ready → URL; failed →
 //     delivery:null + the rendition's reason (the §4.3 honest refusal, e.g.
-//     exceeded_duration_ceiling); pending/absent → delivery:null, reason:pending.
+//     exceeded_duration_ceiling); pending (a job queued or running) →
+//     reason:pending; not_derived or absent (nothing will produce it) →
+//     reason:not_derived. See renditionStateResolution.
 //     device does not affect A/V (their bounds are transcode-time, not per-device).
 func (s *Service) resolveNonOriginal(intent plate.Intent, device plate.DeviceClass, asset plate.Asset) plate.DeliveryResolution {
 	// DELETED MEANS NOT SERVED (V2.1). The two-step delete is about the BYTES —
@@ -724,9 +748,10 @@ func (s *Service) resolveNonOriginal(intent plate.Intent, device plate.DeviceCla
 		poster, ok := findRendition(asset, plate.Poster)
 		if !ok || poster.Status != plate.RenditionStatus("ready") {
 			// INHERIT the poster's state rather than inventing one: a
-			// `not_derived` poster makes thumbnail answer `not_derived` too, and
-			// a pending one answers pending. Answering `pending` for a poster
-			// that will never exist is the lie this whole tier removed.
+			// `not_derived` (or absent) poster makes thumbnail answer
+			// `not_derived` too, and a pending one answers pending. Answering
+			// `pending` for a poster that will never exist is the lie this whole
+			// tier removed.
 			return renditionStateResolution(intent, poster, ok)
 		}
 		preset := imagePreset(intent, device, poster.Width, poster.Height)
@@ -754,38 +779,18 @@ func (s *Service) resolveNonOriginal(intent plate.Intent, device plate.DeviceCla
 		return res
 	}
 
-	// A/V: find the rendition for this intent.
-	for _, rend := range asset.Renditions {
-		if rend.Intent != intent {
-			continue
+	// A/V: the rendition for this intent. Ready → its URL; anything else (or
+	// none) → the honest refusal from the one function that decides it.
+	rend, found := findRendition(asset, intent)
+	if found && rend.Status == plate.RenditionStatus("ready") {
+		res, err := s.urls.Resolve(intent, asset.Kind, asset.Vault.Key)
+		if err != nil {
+			reason := plate.ReasonCodeUnsupportedFormat
+			return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &reason}
 		}
-		switch rend.Status {
-		case plate.RenditionStatus("ready"):
-			res, err := s.urls.Resolve(intent, asset.Kind, asset.Vault.Key)
-			if err != nil {
-				reason := plate.ReasonCodeUnsupportedFormat
-				return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &reason}
-			}
-			return res
-		case plate.RenditionStatus("failed"):
-			// The honest refusal — carry the rendition's closed-enum reason.
-			return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: rend.Reason}
-		case plate.RenditionStatusNotDerived:
-			// The upload declined derivation (skip_derivations), so nothing is
-			// coming on its own. This case is REQUIRED, not decorative: the
-			// default arm below answers `pending`, which would tell a caller to
-			// poll forever for a rendition no automatic path will ever produce.
-			// The row carries no reason (the status says it), so name it here.
-			notDerived := plate.ReasonCodeNotDerived
-			return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &notDerived}
-		default: // pending
-			pending := plate.ReasonCodePending
-			return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &pending}
-		}
+		return res
 	}
-	// No rendition yet (worker hasn't produced it) → pending.
-	pending := plate.ReasonCodePending
-	return plate.DeliveryResolution{Intent: intent, Delivery: nil, Reason: &pending}
+	return renditionStateResolution(intent, rend, found)
 }
 
 func validIntent(i plate.Intent) bool {
@@ -873,22 +878,39 @@ func (s *Service) handleRequestRendition(w http.ResponseWriter, r *http.Request)
 	}
 
 	// An already-existing rendition for this intent is returned as-is (idempotent
-	// per (asset, intent), per the contract).
+	// per (asset, intent), per the contract) when it is a settled FACT: `ready`,
+	// or a `failed` ROW (a recorded refusal such as a ceiling breach — re-asking
+	// does not change the file).
 	//
-	// EXCEPT a `not_derived` row, which is treated exactly as if no row existed.
-	// That status means the INGEST declined to derive automatically
-	// (skip_derivations) — it is not a ban on ever deriving. An archive-only
-	// asset the owner later wants shown is an ordinary change of mind, and this
-	// request is that new decision, so it enqueues and the job's result replaces
-	// the row. Terminal for the automatic path, requestable on demand.
+	// Everything else falls through to EnqueueJob, which is itself idempotent:
+	//   - `pending` (a job is queued or running — e.g. the poster finalize
+	//     queued) returns that same job, 202, rather than a second one.
+	//   - `not_derived` is treated exactly as if no row existed. That status
+	//     means the INGEST declined to derive automatically (skip_derivations), or
+	//     nothing ever queued it — it is not a ban on ever deriving. This request
+	//     is the owner's new decision, so it enqueues and the job's result
+	//     replaces the row. Terminal for the automatic path, requestable on demand.
+	//   - a failure recorded only on the JOB (the worker gave up after its
+	//     retries; no rendition row) is retried: EnqueueJob re-queues a failed job.
+	//     This is how an operator or owner retries a failed poster.
 	for _, rend := range asset.Renditions {
-		if rend.Intent == req.Intent {
-			if rend.Status == plate.RenditionStatusNotDerived {
-				break
+		if rend.Intent != req.Intent {
+			continue
+		}
+		settled := rend.Status == plate.RenditionStatus("ready")
+		if rend.Status == plate.RenditionStatus("failed") {
+			rowStatus, rowExists, serr := s.store.RenditionStatusFor(r.Context(), assetID, req.Intent)
+			if serr != nil {
+				writeError(w, http.StatusInternalServerError, "internal", "could not check rendition state")
+				return
 			}
+			settled = rowExists && rowStatus == plate.RenditionStatus("failed")
+		}
+		if settled {
 			writeJSON(w, http.StatusOK, rend)
 			return
 		}
+		break
 	}
 
 	// Image intents resolve SYNCHRONOUSLY (spec §5.2): imgproxy transforms on the
@@ -900,6 +922,18 @@ func (s *Service) handleRequestRendition(w http.ResponseWriter, r *http.Request)
 			Intent: req.Intent,
 			Status: plate.RenditionStatus("ready"),
 		})
+		return
+	}
+
+	// Only an intent the worker can derive for this kind is requestable
+	// (derivableIntents): a video's poster/loop/detail, an audio's detail. Any
+	// other — an image intent on audio, a zoom rung or an image-ladder intent on a
+	// video (those inherit the poster: request `poster`), anything on a document
+	// — is refused here and creates NO job. Enqueuing one only made the worker
+	// download the original, fail, retry, and end `failed`. Its resolve answer
+	// stays `not_derived`.
+	if !derivable(asset.Kind, req.Intent) {
+		writeError(w, http.StatusBadRequest, "bad_request", "intent is not derivable for this asset's kind")
 		return
 	}
 

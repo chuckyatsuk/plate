@@ -765,12 +765,11 @@ func (p *Postgres) renditionsFor(ctx context.Context, assetID string) ([]plate.R
 	return renditionsForPool(ctx, p.pool, assetID)
 }
 
-// RenditionStatusFor returns the current status of one (asset, intent) rendition,
-// or ("", false) if no row exists. Used by the authored-rendition path (Tier 2
-// V4.1) to reject authoring over an existing `ready` rendition (409): replacing a
-// ready rendition is an explicit delete-then-author, not a silent overwrite. A
-// non-ready row (pending/failed/not_derived) does NOT block — authoring an intent
-// that failed or was declined is exactly the on-demand request that is allowed.
+// RenditionStatusFor returns the stored ROW status of one (asset, intent)
+// rendition, or ("", false) if no row exists. It reads the row only, not the job
+// queue: the renditions endpoint uses it to tell a recorded refusal (a failed
+// row) from a failure that exists only on the job (retryable). The authored
+// path's 409 uses RenditionAuthored, which also knows who produced the row.
 func (p *Postgres) RenditionStatusFor(ctx context.Context, assetID string, intent plate.Intent) (plate.RenditionStatus, bool, error) {
 	var status string
 	err := p.pool.QueryRow(ctx, `
@@ -785,10 +784,63 @@ func (p *Postgres) RenditionStatusFor(ctx context.Context, assetID string, inten
 	return plate.RenditionStatus(status), true, nil
 }
 
+// effectiveRenditionsSQL is THE answer to "what state is each of this asset's
+// renditions in", and the one place that decides whether something is coming.
+// It merges the rendition rows with the asset's job queue, because a queued job
+// has no rendition row until the worker finishes it:
+//
+//   - a queued or running job makes its intent `pending` (unless a `ready` row
+//     already exists — a ready rendition is never demoted). That includes a job
+//     over a `not_derived` or `failed` row: an explicit request or an authored
+//     file is on its way, so polling is correct.
+//   - a job that failed terminally, with no row (or over a `not_derived` row),
+//     is `failed` carrying the job's reason: the worker tried and gave up,
+//     which is neither "coming" nor "nobody asked".
+//   - otherwise an existing row answers for itself (ready/failed/not_derived).
+//   - an intent with neither a row nor a job is simply absent. The delivery
+//     resolver answers an absent intent `not_derived`: nothing will produce it
+//     on its own, and it stays requestable on demand.
+//
+// It is built over a row filter (a predicate on `asset`/`intent`, applied to
+// both tables) so the per-asset read and the operator's poster report share the
+// one rule rather than each restating it. Only the latest job per (asset,
+// intent) counts: a retried job supersedes its failed predecessor. The result
+// columns are asset, intent, status, width, height, duration_s, has_audio,
+// reason.
+func effectiveRenditionsSQL(filter string) string {
+	return `
+		WITH r AS (
+			SELECT asset, intent, status, width, height, duration_s, has_audio, reason
+			FROM renditions WHERE ` + filter + `
+		), j AS (
+			SELECT DISTINCT ON (asset, intent) asset, intent, status, reason
+			FROM jobs WHERE ` + filter + `
+			ORDER BY asset, intent, created DESC
+		), m AS (
+			SELECT COALESCE(r.asset, j.asset) AS asset, COALESCE(r.intent, j.intent) AS intent,
+			       (j.status IN ('queued', 'running') AND r.status IS DISTINCT FROM 'ready') AS coming,
+			       r.status AS row_status, r.reason AS row_reason,
+			       j.status AS job_status, j.reason AS job_reason,
+			       r.width, r.height, r.duration_s, r.has_audio
+			FROM r FULL OUTER JOIN j ON j.asset = r.asset AND j.intent = r.intent
+		)
+		SELECT asset, intent,
+		       CASE WHEN coming THEN 'pending'
+		            WHEN job_failed THEN 'failed'
+		            ELSE row_status END AS status,
+		       width, height, duration_s, has_audio,
+		       CASE WHEN coming THEN NULL
+		            WHEN job_failed THEN COALESCE(job_reason, 'failed')
+		            ELSE row_reason END AS reason
+		FROM (SELECT m.*, (job_status = 'failed' AND (row_status IS NULL OR row_status = 'not_derived')) AS job_failed FROM m) m
+		WHERE row_status IS NOT NULL OR coming OR job_status = 'failed'`
+}
+
 func renditionsForPool(ctx context.Context, pool *pgxpool.Pool, assetID string) ([]plate.Rendition, error) {
 	rows, err := pool.Query(ctx, `
 		SELECT intent, status, width, height, duration_s, has_audio, reason
-		FROM renditions WHERE asset = $1 ORDER BY intent`, assetID)
+		FROM (`+effectiveRenditionsSQL("asset = $1")+`) e
+		ORDER BY intent`, assetID)
 	if err != nil {
 		return nil, err
 	}

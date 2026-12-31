@@ -37,16 +37,47 @@ type ClaimedJob struct {
 	// at. Empty for a derive job (which reads VaultKey). The worker reads SourceKey
 	// when set, VaultKey otherwise.
 	SourceKey string
+	// LockedAt is the claim's lease identity: the locked_at this claim stamped.
+	// Every write that records the job's outcome is conditioned on it (see
+	// JobLease), so a claim that lost its job — superseded by an authored file,
+	// or reclaimed after a stale heartbeat — cannot land its result.
+	LockedAt time.Time
 }
+
+// JobLease identifies ONE claim of a job: its id plus the locked_at that claim
+// stamped. A job re-queued (superseded) or re-claimed gets a different (or no)
+// locked_at, so an outcome written under an old lease is refused.
+type JobLease struct {
+	ID       string
+	LockedAt time.Time
+}
+
+// Lease returns the claim's lease, the token the outcome writes require.
+func (c ClaimedJob) Lease() JobLease { return JobLease{ID: c.ID, LockedAt: c.LockedAt} }
 
 // ErrNoJob is returned by ClaimNextJob when the queue has nothing runnable.
 var ErrNoJob = errors.New("store: no job available")
+
+// ErrLeaseLost is returned when a job's outcome is written under a lease the job
+// no longer holds: it was superseded (an authored file replaced it) or reclaimed
+// by another worker. The outcome is discarded; the job's current holder decides.
+var ErrLeaseLost = errors.New("store: job lease lost (superseded or reclaimed)")
+
+// leaseHeldSQL is the predicate every outcome write is conditioned on.
+const leaseHeldSQL = `id = $1 AND status = 'running' AND locked_at = $2`
 
 // EnqueueJob inserts a queued A/V derivation job for an owned asset. Account-
 // scoped: the job carries the caller's account, and the asset must belong to it
 // (verified by the caller before enqueue). Idempotent per (asset, intent):
 // re-enqueueing an existing non-failed job returns it rather than duplicating.
 func (p *Postgres) EnqueueJob(ctx context.Context, account, assetID string, intent plate.Intent) (plate.Job, error) {
+	j, _, err := p.enqueueJob(ctx, account, assetID, intent)
+	return j, err
+}
+
+// enqueueJob is EnqueueJob, also reporting whether it inserted a new job (true)
+// or returned an existing non-failed one (false) — what a backfill counts.
+func (p *Postgres) enqueueJob(ctx context.Context, account, assetID string, intent plate.Intent) (plate.Job, bool, error) {
 	// Reuse an existing job for this (asset, intent) unless it failed — a retry of
 	// a failed one re-queues it.
 	var (
@@ -65,11 +96,11 @@ func (p *Postgres) EnqueueJob(ctx context.Context, account, assetID string, inte
 	case errors.Is(err, pgx.ErrNoRows):
 		existing = false
 	default:
-		return plate.Job{}, err
+		return plate.Job{}, false, err
 	}
 
 	if existing && j.Status != plate.JobStatus("failed") {
-		return j, nil // queued/running/succeeded — return as-is (idempotent)
+		return j, false, nil // queued/running/succeeded — return as-is (idempotent)
 	}
 
 	jobID := id.New()
@@ -78,57 +109,89 @@ func (p *Postgres) EnqueueJob(ctx context.Context, account, assetID string, inte
 		VALUES ($1, $2, $3, $4, 'queued')
 		RETURNING id, asset, intent, status, retries, created, updated`,
 		jobID, account, assetID, string(intent))
-	return scanJobBasic(row)
+	nj, err := scanJobBasic(row)
+	if err != nil {
+		return plate.Job{}, false, err
+	}
+	return nj, true, nil
 }
 
-// EnqueueRemuxJob inserts a queued REMUX job for an AUTHORED rendition (Tier 2
-// V4.1): mode='remux', source_key = the staging key the authored file landed at.
-// The worker stream-copies that file into the intent's delivery object instead of
+// EnqueueRemuxJob queues a REMUX job for an AUTHORED rendition (Tier 2 V4.1):
+// mode='remux', source_key = the staging key the authored file landed at. The
+// worker stream-copies that file into the intent's delivery object instead of
 // transcoding the vault original. Account-scoped; the asset must belong to the
-// caller (verified before enqueue). Idempotent per (asset, intent) like EnqueueJob:
-// a re-authored intent whose prior job is non-failed returns it, and its
-// source_key is updated to the new staging file so the re-run reads the fresh
-// upload (an authored intent whose old job is queued/running but whose file was
-// re-uploaded must remux the NEW bytes).
+// caller (verified before enqueue).
+//
+// An authored file SUPERSEDES any existing job for the (asset, intent), whatever
+// its state: the author's bytes are the newest decision. In one transaction the
+// latest job is reset to a fresh queued remux — status 'queued', mode 'remux',
+// the new source_key, lease cleared, retries/progress/reason/last_error reset.
+// That matters for every state, not only a queued one:
+//   - queued: it now runs the remux, with a full set of attempts.
+//   - running: its worker's lease is gone, so the derive it is still doing
+//     cannot record its outcome (CompleteJob and friends refuse it), and the job
+//     is claimable again as the remux.
+//   - succeeded/failed: it runs again, as the remux. (Re-pointing a succeeded
+//     job without re-queuing it would accept the file and never apply it.)
 func (p *Postgres) EnqueueRemuxJob(ctx context.Context, account, assetID string, intent plate.Intent, sourceKey string) (plate.Job, error) {
-	var (
-		j        plate.Job
-		existing bool
-	)
-	err := p.pool.QueryRow(ctx, `
-		SELECT id, asset, intent, status, retries
-		FROM jobs
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return plate.Job{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var existingID string
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM jobs
 		WHERE account = $1 AND asset = $2 AND intent = $3
-		ORDER BY created DESC LIMIT 1`, account, assetID, string(intent)).
-		Scan(&j.Id, &j.Asset, &j.Intent, &j.Status, &j.Retries)
+		ORDER BY created DESC LIMIT 1
+		FOR UPDATE`, account, assetID, string(intent)).Scan(&existingID)
+	var row pgx.Row
 	switch {
 	case err == nil:
-		existing = true
+		row = tx.QueryRow(ctx, `
+			UPDATE jobs SET status = 'queued', mode = 'remux', source_key = $2,
+				locked_at = NULL, heartbeat_at = NULL, retries = 0, progress = NULL,
+				reason = NULL, last_error = NULL, updated = now()
+			WHERE id = $1
+			RETURNING id, asset, intent, status, retries, created, updated`,
+			existingID, sourceKey)
 	case errors.Is(err, pgx.ErrNoRows):
-		existing = false
+		row = tx.QueryRow(ctx, `
+			INSERT INTO jobs (id, account, asset, intent, status, mode, source_key)
+			VALUES ($1, $2, $3, $4, 'queued', 'remux', $5)
+			RETURNING id, asset, intent, status, retries, created, updated`,
+			id.New(), account, assetID, string(intent), sourceKey)
 	default:
 		return plate.Job{}, err
 	}
-
-	if existing && j.Status != plate.JobStatus("failed") {
-		// Re-point the existing non-failed job at the freshly-uploaded staging file
-		// and ensure it is a remux — the author just replaced the source bytes.
-		if _, err := p.pool.Exec(ctx, `
-			UPDATE jobs SET source_key = $1, mode = 'remux', updated = now()
-			WHERE id = $2`, sourceKey, j.Id); err != nil {
-			return plate.Job{}, err
-		}
-		j.Status = plate.JobStatus("queued")
-		return j, nil
+	j, err := scanJobBasic(row)
+	if err != nil {
+		return plate.Job{}, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return plate.Job{}, err
+	}
+	return j, nil
+}
 
-	jobID := id.New()
-	row := p.pool.QueryRow(ctx, `
-		INSERT INTO jobs (id, account, asset, intent, status, mode, source_key)
-		VALUES ($1, $2, $3, $4, 'queued', 'remux', $5)
-		RETURNING id, asset, intent, status, retries, created, updated`,
-		jobID, account, assetID, string(intent), sourceKey)
-	return scanJobBasic(row)
+// RenditionAuthored reports whether (asset, intent) has a READY rendition that
+// was itself AUTHORED. The rendition row carries no provenance, so the truthful
+// source is the job that produced it: CompleteJob writes the row and marks its
+// job succeeded in one transaction, and an authored file always runs as a
+// mode='remux' job (EnqueueRemuxJob). So: a ready row whose latest job is a
+// succeeded remux is authored; a ready row from a derive (or with no job at all)
+// is derived. Authoring over an authored ready rendition is refused (409) —
+// replacing one is a delete-then-author — while a derived one is replaced.
+func (p *Postgres) RenditionAuthored(ctx context.Context, assetID string, intent plate.Intent) (bool, error) {
+	var authored bool
+	err := p.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM renditions WHERE asset = $1 AND intent = $2 AND status = 'ready')
+		   AND COALESCE((SELECT mode = 'remux' AND status = 'succeeded' FROM jobs
+		                 WHERE asset = $1 AND intent = $2
+		                 ORDER BY created DESC LIMIT 1), false)`,
+		assetID, string(intent)).Scan(&authored)
+	return authored, err
 }
 
 // ClaimNextJob atomically claims the oldest queued job (or a job whose lease has
@@ -169,14 +232,14 @@ func (p *Postgres) ClaimNextJob(ctx context.Context, leaseTTL time.Duration) (Cl
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
-		RETURNING id, account, asset, intent, retries, mode, source_key`,
+		RETURNING id, account, asset, intent, retries, mode, source_key, locked_at`,
 		staleBefore)
 
 	var (
 		cj        ClaimedJob
 		sourceKey *string
 	)
-	if err := row.Scan(&cj.ID, &cj.Account, &cj.Asset, &cj.Intent, &cj.Attempts, &cj.Mode, &sourceKey); err != nil {
+	if err := row.Scan(&cj.ID, &cj.Account, &cj.Asset, &cj.Intent, &cj.Attempts, &cj.Mode, &sourceKey, &cj.LockedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ClaimedJob{}, ErrNoJob
 		}
@@ -207,22 +270,25 @@ func (p *Postgres) Heartbeat(ctx context.Context, jobID string, progress float64
 
 // CompleteJob marks a job succeeded AND upserts its ready rendition in ONE
 // transaction (spec Q4: the job and rendition commit together). The rendition
-// points at the produced object key with its delivery mode.
-func (p *Postgres) CompleteJob(ctx context.Context, jobID string, rend RenditionRecord) error {
+// points at the produced object key with its delivery mode. Conditioned on the
+// claim's lease: a claim whose job was superseded or reclaimed gets
+// ErrLeaseLost and writes nothing.
+func (p *Postgres) CompleteJob(ctx context.Context, lease JobLease, rend RenditionRecord) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
-	// Confirm the job is still ours to complete (its lease didn't get reclaimed).
+	// Confirm the job is still ours to complete: running, under THIS claim. FOR
+	// UPDATE so a concurrent supersede waits for this commit (or wins first).
 	var asset string
 	var intent string
 	if err := tx.QueryRow(ctx, `
-		SELECT asset, intent FROM jobs WHERE id = $1 AND status = 'running'`,
-		jobID).Scan(&asset, &intent); err != nil {
+		SELECT asset, intent FROM jobs WHERE `+leaseHeldSQL+` FOR UPDATE`,
+		lease.ID, lease.LockedAt).Scan(&asset, &intent); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("store: job %s not running (lease lost?)", jobID)
+			return fmt.Errorf("store: job %s: %w", lease.ID, ErrLeaseLost)
 		}
 		return err
 	}
@@ -240,42 +306,65 @@ func (p *Postgres) CompleteJob(ctx context.Context, jobID string, rend Rendition
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE jobs SET status = 'succeeded', progress = 1, updated = now() WHERE id = $1`,
-		jobID); err != nil {
+		lease.ID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// LeaseHeld reports whether a claim still holds its job. The worker checks it
+// before writing a rendition object, so a superseded derive does not overwrite
+// the delivery bytes an authored remux is about to (or did) write. It narrows,
+// not closes, that window; the row write (CompleteJob) is the hard guard.
+func (p *Postgres) LeaseHeld(ctx context.Context, lease JobLease) (bool, error) {
+	var held bool
+	err := p.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE `+leaseHeldSQL+`)`,
+		lease.ID, lease.LockedAt).Scan(&held)
+	return held, err
 }
 
 // CompleteJobNoRendition marks a job succeeded WITHOUT writing a rendition object
 // — used when the worker's correct outcome is a refusal (e.g. a ceiling breach
 // already recorded as a failed rendition row). The job did its work; there is
 // simply no deliverable object.
-func (p *Postgres) CompleteJobNoRendition(ctx context.Context, jobID string) error {
-	_, err := p.pool.Exec(ctx,
-		`UPDATE jobs SET status = 'succeeded', progress = 1, updated = now() WHERE id = $1`, jobID)
-	return err
+//
+// Conditioned on the claim's lease like CompleteJob.
+func (p *Postgres) CompleteJobNoRendition(ctx context.Context, lease JobLease) error {
+	tag, err := p.pool.Exec(ctx,
+		`UPDATE jobs SET status = 'succeeded', progress = 1, updated = now() WHERE `+leaseHeldSQL,
+		lease.ID, lease.LockedAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("store: job %s: %w", lease.ID, ErrLeaseLost)
+	}
+	return nil
 }
 
 // FailJob records a job failure. If attempts remain below maxAttempts it is
 // re-queued (recoverable — the vault original still exists, spec §5.2); otherwise
 // it is marked failed with a closed-enum reason the delivery path surfaces.
-func (p *Postgres) FailJob(ctx context.Context, jobID string, maxAttempts int32, reason plate.ReasonCode, errMsg string) error {
-	var attempts int32
-	if err := p.pool.QueryRow(ctx, `SELECT retries FROM jobs WHERE id = $1`, jobID).Scan(&attempts); err != nil {
+// Conditioned on the claim's lease: a claim that lost its job (superseded or
+// reclaimed) gets ErrLeaseLost and changes nothing — it must not re-queue or
+// fail a job another claim now owns.
+func (p *Postgres) FailJob(ctx context.Context, lease JobLease, maxAttempts int32, reason plate.ReasonCode, errMsg string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE jobs SET
+			status       = CASE WHEN retries < $3 THEN 'queued' ELSE 'failed' END,
+			locked_at    = CASE WHEN retries < $3 THEN NULL ELSE locked_at END,
+			heartbeat_at = CASE WHEN retries < $3 THEN NULL ELSE heartbeat_at END,
+			reason       = CASE WHEN retries < $3 THEN reason ELSE $4 END,
+			last_error   = $5,
+			updated      = now()
+		WHERE `+leaseHeldSQL, lease.ID, lease.LockedAt, maxAttempts, string(reason), errMsg)
+	if err != nil {
 		return err
 	}
-	if attempts < maxAttempts {
-		// Re-queue for another attempt; clear the lease.
-		_, err := p.pool.Exec(ctx, `
-			UPDATE jobs SET status = 'queued', locked_at = NULL, heartbeat_at = NULL,
-				last_error = $2, updated = now()
-			WHERE id = $1`, jobID, errMsg)
-		return err
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("store: job %s: %w", lease.ID, ErrLeaseLost)
 	}
-	_, err := p.pool.Exec(ctx, `
-		UPDATE jobs SET status = 'failed', reason = $2, last_error = $3, updated = now()
-		WHERE id = $1`, jobID, string(reason), errMsg)
-	return err
+	return nil
 }
 
 // DeletedAsset is an asset marked for deletion whose bytes the purge sweep must
@@ -348,13 +437,37 @@ func (p *Postgres) MarkProbeFailed(ctx context.Context, assetID string) error {
 // worker refused because a ceiling was breached (e.g. detail over the duration
 // ceiling), carrying the closed-enum reason. Delivery surfaces it as
 // delivery:null + reason (§4.3 honest refusal). One row per (asset,intent).
-func (p *Postgres) FailedRenditionForCeiling(ctx context.Context, assetID string, intent plate.Intent, reason plate.ReasonCode) error {
-	_, err := p.pool.Exec(ctx, `
+//
+// Conditioned on the claim's lease, and it completes the job in the SAME
+// transaction (the refusal and the job's success commit together, like
+// CompleteJob): a superseded claim gets ErrLeaseLost and writes no refusal.
+func (p *Postgres) FailedRenditionForCeiling(ctx context.Context, lease JobLease, assetID string, intent plate.Intent, reason plate.ReasonCode) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE `+leaseHeldSQL+` FOR UPDATE)`,
+		lease.ID, lease.LockedAt).Scan(&held); err != nil {
+		return err
+	}
+	if !held {
+		return fmt.Errorf("store: job %s: %w", lease.ID, ErrLeaseLost)
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO renditions (asset, intent, status, reason)
 		VALUES ($1, $2, 'failed', $3)
 		ON CONFLICT (asset, intent) DO UPDATE SET status = 'failed', reason = EXCLUDED.reason`,
-		assetID, string(intent), string(reason))
-	return err
+		assetID, string(intent), string(reason)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE jobs SET status = 'succeeded', progress = 1, updated = now() WHERE id = $1`,
+		lease.ID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // MarkNotDerived records that an intent will not be derived automatically,

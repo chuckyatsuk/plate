@@ -120,9 +120,15 @@ type Store interface {
 	AssetOwnedBy(ctx context.Context, account, assetID string) (bool, error)
 
 	// RenditionStatusFor returns one (asset, intent) rendition's status, or
-	// ("", false) if no row exists. The authored-rendition path (Tier 2 V4.1) uses
-	// it to reject authoring over an existing `ready` rendition (409).
+	// ("", false) if no row exists — the stored ROW only, not the job queue
+	// (the renditions endpoint uses it to tell a recorded refusal from a
+	// job-only failure).
 	RenditionStatusFor(ctx context.Context, assetID string, intent plate.Intent) (plate.RenditionStatus, bool, error)
+
+	// RenditionAuthored reports whether (asset, intent) has a READY rendition
+	// that was itself authored (its producing job was a remux). The authored
+	// upload path refuses to author over one (409) but replaces a derived one.
+	RenditionAuthored(ctx context.Context, assetID string, intent plate.Intent) (bool, error)
 
 	// ── exports (Tier 1: the export capability) ─────────────────────────────
 
@@ -194,8 +200,9 @@ type Store interface {
 
 	// EnqueueRemuxJob queues a REMUX job for an authored rendition (Tier 2 V4.1):
 	// mode='remux', reading the authored file at sourceKey and copying it into the
-	// intent's delivery object. Idempotent per (asset, intent); a re-authored intent
-	// re-points the existing non-failed job at the new staging file.
+	// intent's delivery object. One job per (asset, intent): the authored file
+	// SUPERSEDES the intent's latest job whatever its state (reset to a fresh
+	// queued remux; a running claim loses its lease and cannot land its result).
 	EnqueueRemuxJob(ctx context.Context, account, assetID string, intent plate.Intent, sourceKey string) (plate.Job, error)
 
 	// MarkNotDerived records an intent as terminally not-derived-automatically,
