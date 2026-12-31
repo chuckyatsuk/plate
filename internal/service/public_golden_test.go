@@ -97,7 +97,10 @@ func replaceBars(s string) string {
 	return string(b)
 }
 
-// Recorded from fc326df (pre-batch) with PLATE_GOLDEN_RECORD=1.
+// Recorded from fc326df (pre-batch) with PLATE_GOLDEN_RECORD=1. One intended
+// change since: a video's zoom_1 (no rendition, no job — nothing will ever
+// derive it) answers `not_derived` instead of `pending`. It is a refusal body,
+// so no persisted URL changes.
 var publicResolveGolden = map[string]string{
 	"01M2KWA9BQ645WM87MZ4TENG8F|grid|":             "200 {\"delivery\":{\"height\":533,\"mode\":\"public\",\"url\":\"https://plate-img.everysinglefile.com/xWAn8joP_B1PAAIwuo9Wk2FxWtjDyxpz387cvKfeXRs/grid/plain/s3://plate/vault/uriaran/01M2KWA9BQ645WM87MZ4TENG8F\",\"width\":800},\"intent\":\"grid\"}",
 	"01M2KWA9BQ645WM87MZ4TENG8F|grid|desktop":      "200 {\"delivery\":{\"height\":533,\"mode\":\"public\",\"url\":\"https://plate-img.everysinglefile.com/xWAn8joP_B1PAAIwuo9Wk2FxWtjDyxpz387cvKfeXRs/grid/plain/s3://plate/vault/uriaran/01M2KWA9BQ645WM87MZ4TENG8F\",\"width\":800},\"intent\":\"grid\"}",
@@ -135,7 +138,7 @@ var publicResolveGolden = map[string]string{
 	"01M2KWA9BQ645WM87MZ4VIDEO0|thumbnail|":        "200 {\"delivery\":{\"height\":225,\"mode\":\"public\",\"url\":\"https://plate-img.everysinglefile.com/vMJKU91GNJZVwZXK6W0q5G4fKPZ4aMVUIcz2bikGc4M/thumbnail/plain/s3://plate/delivery/uriaran/01M2KWA9BQ645WM87MZ4VIDEO0/poster\",\"width\":400},\"intent\":\"thumbnail\"}",
 	"01M2KWA9BQ645WM87MZ4VIDEO0|thumbnail|desktop": "200 {\"delivery\":{\"height\":225,\"mode\":\"public\",\"url\":\"https://plate-img.everysinglefile.com/vMJKU91GNJZVwZXK6W0q5G4fKPZ4aMVUIcz2bikGc4M/thumbnail/plain/s3://plate/delivery/uriaran/01M2KWA9BQ645WM87MZ4VIDEO0/poster\",\"width\":400},\"intent\":\"thumbnail\"}",
 	"01M2KWA9BQ645WM87MZ4VIDEO0|thumbnail|mobile":  "200 {\"delivery\":{\"height\":225,\"mode\":\"public\",\"url\":\"https://plate-img.everysinglefile.com/vMJKU91GNJZVwZXK6W0q5G4fKPZ4aMVUIcz2bikGc4M/thumbnail/plain/s3://plate/delivery/uriaran/01M2KWA9BQ645WM87MZ4VIDEO0/poster\",\"width\":400},\"intent\":\"thumbnail\"}",
-	"01M2KWA9BQ645WM87MZ4VIDEO0|zoom_1|":           "200 {\"delivery\":null,\"intent\":\"zoom_1\",\"reason\":\"pending\"}",
-	"01M2KWA9BQ645WM87MZ4VIDEO0|zoom_1|desktop":    "200 {\"delivery\":null,\"intent\":\"zoom_1\",\"reason\":\"pending\"}",
-	"01M2KWA9BQ645WM87MZ4VIDEO0|zoom_1|mobile":     "200 {\"delivery\":null,\"intent\":\"zoom_1\",\"reason\":\"pending\"}",
+	"01M2KWA9BQ645WM87MZ4VIDEO0|zoom_1|":           "200 {\"delivery\":null,\"intent\":\"zoom_1\",\"reason\":\"not_derived\"}",
+	"01M2KWA9BQ645WM87MZ4VIDEO0|zoom_1|desktop":    "200 {\"delivery\":null,\"intent\":\"zoom_1\",\"reason\":\"not_derived\"}",
+	"01M2KWA9BQ645WM87MZ4VIDEO0|zoom_1|mobile":     "200 {\"delivery\":null,\"intent\":\"zoom_1\",\"reason\":\"not_derived\"}",
 }

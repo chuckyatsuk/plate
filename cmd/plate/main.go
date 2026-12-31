@@ -32,7 +32,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: plate <serve|work|accounts|checksums|token|keypair|imgproxy-presets>")
+		fmt.Fprintln(os.Stderr, "usage: plate <serve|work|accounts|checksums|renditions|token|keypair|imgproxy-presets>")
 		os.Exit(2)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil)) // structured logs to stdout (twelve-factor)
@@ -64,6 +64,11 @@ func main() {
 			log.Error("checksums failed", "err", err)
 			os.Exit(1)
 		}
+	case "renditions":
+		if err := renditions(); err != nil {
+			log.Error("renditions failed", "err", err)
+			os.Exit(1)
+		}
 	case "token":
 		if err := mintToken(); err != nil {
 			log.Error("token failed", "err", err)
@@ -75,7 +80,7 @@ func main() {
 			os.Exit(1)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "plate: unknown command %q (want serve|work|accounts|checksums|token|keypair|imgproxy-presets)\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "plate: unknown command %q (want serve|work|accounts|checksums|renditions|token|keypair|imgproxy-presets)\n", os.Args[1])
 		os.Exit(2)
 	}
 }
@@ -593,6 +598,104 @@ func checksums(log *slog.Logger) error {
 	default:
 		return usage
 	}
+}
+
+// renditions is the operator subcommand for video posters:
+//
+//	plate renditions status
+//	plate renditions backfill-posters [--max N] [--retry-failed]
+//
+// finalize queues a video's `poster` together with its `detail`. Videos
+// finalized by an earlier version got only `detail`, so their poster — the still
+// every image intent of a video is served from — was never queued and answers
+// `not_derived` until someone requests it. After upgrading, run the backfill
+// once to queue those posters; the worker then derives them (each is a seconds-
+// long job, claimed ahead of any detail transcode).
+//
+// status counts live videos by poster state: ready, queued (or running),
+// failed, and the backlog (no poster row and no poster job). Videos uploaded
+// with skip_derivations are counted on their own and never touched — their
+// uploader declined derivation. backfill-posters queues a poster for every
+// video in the backlog, prints `enqueued=N already=N retried=N`, then the
+// status again. It is idempotent: a rerun enqueues 0. On a large deployment run
+// it in batches (--max N, repeated until backlog=0): backfilled posters share
+// the queue's first tier with new uploads' posters, so one huge pass delays
+// those. FAILED posters are not retried unless --retry-failed is given, which
+// re-queues every video whose latest poster job failed (poster jobs only). One
+// asset's poster can also be retried by requesting the rendition
+// (POST /v1/assets/{assetId}/renditions with intent `poster`). A retry runs the
+// job's attempts again straight away; there is no backoff between attempts.
+//
+// Output is counts only, never ids. Needs DATABASE_URL; run it on the worker
+// machine (it has the database and runs the jobs it queues).
+func renditions() error {
+	sub, opt, err := parseRenditionsArgs(os.Args[2:])
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		return fmt.Errorf("DATABASE_URL is required")
+	}
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	report := func() error {
+		b, err := st.PosterBacklogStatus(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Println(formatPosterBacklog(b))
+		return nil
+	}
+
+	switch sub {
+	case "status":
+		return report()
+	case "backfill-posters":
+		res, err := st.BackfillPosters(ctx, opt)
+		fmt.Println(formatPosterBackfill(res))
+		if err != nil {
+			return err
+		}
+		return report()
+	}
+	return nil
+}
+
+// parseRenditionsArgs parses `plate renditions <sub> [flags]` (args without the
+// leading "renditions"). --max must be >= 0 (0 = no cap).
+func parseRenditionsArgs(args []string) (string, store.PosterBackfillOptions, error) {
+	var opt store.PosterBackfillOptions
+	usage := fmt.Errorf("usage: plate renditions <status|backfill-posters> [--max N] [--retry-failed]")
+	if len(args) < 1 || (args[0] != "status" && args[0] != "backfill-posters") {
+		return "", opt, usage
+	}
+	fs := flag.NewFlagSet("renditions", flag.ContinueOnError)
+	fs.IntVar(&opt.Max, "max", 0, "backfill-posters: handle at most this many videos (0 = no cap)")
+	fs.BoolVar(&opt.RetryFailed, "retry-failed", false, "backfill-posters: also re-queue videos whose latest poster job failed")
+	if err := fs.Parse(args[1:]); err != nil {
+		return "", opt, err
+	}
+	if opt.Max < 0 {
+		return "", opt, fmt.Errorf("--max must be >= 0 (0 = no cap), got %d", opt.Max)
+	}
+	return args[0], opt, nil
+}
+
+func formatPosterBacklog(b store.PosterBacklog) string {
+	return fmt.Sprintf("live_videos=%d poster_ready=%d poster_queued=%d poster_failed=%d backlog=%d other=%d skip_derivations=%d",
+		b.LiveVideos, b.Ready, b.Queued, b.Failed, b.Backlog, b.Other, b.SkipDerivations)
+}
+
+func formatPosterBackfill(r store.PosterBackfillResult) string {
+	return fmt.Sprintf("enqueued=%d already=%d retried=%d", r.Enqueued, r.Already, r.Retried)
 }
 
 // parseDurationEnv reads a Go duration from an env var, falling back to def on

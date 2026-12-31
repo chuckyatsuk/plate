@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -174,9 +175,15 @@ func (w *Worker) runOne(ctx context.Context, job store.ClaimedJob) {
 	log.Info("job claimed")
 
 	if err := w.process(ctx, job); err != nil {
+		if errors.Is(err, store.ErrLeaseLost) {
+			// Superseded (an authored file replaced this job) or reclaimed: the
+			// job's current holder decides its outcome; this claim records none.
+			log.Info("job lease lost; outcome discarded", "err", err)
+			return
+		}
 		reason := plate.ReasonCodeFailed
 		log.Error("job failed", "err", err)
-		if ferr := w.store.FailJob(ctx, job.ID, w.maxAttempts, reason, err.Error()); ferr != nil {
+		if ferr := w.store.FailJob(ctx, job.Lease(), w.maxAttempts, reason, err.Error()); ferr != nil {
 			log.Error("recording job failure failed", "err", ferr)
 		}
 		return
@@ -240,11 +247,12 @@ func (w *Worker) process(ctx context.Context, job store.ClaimedJob) error {
 	if job.Intent == plate.Detail && w.detailMaxDurationS > 0 && srcProbe.DurationS > w.detailMaxDurationS {
 		w.log.Info("detail refused: over duration ceiling",
 			"asset", job.Asset, "duration_s", srcProbe.DurationS, "ceiling_s", w.detailMaxDurationS)
-		if rerr := w.store.FailedRenditionForCeiling(ctx, job.Asset, job.Intent, plate.ReasonCodeExceededDurationCeiling); rerr != nil {
+		// Records the refusal AND marks the job succeeded (the refusal is the
+		// outcome), in one transaction; no rendition object.
+		if rerr := w.store.FailedRenditionForCeiling(ctx, job.Lease(), job.Asset, job.Intent, plate.ReasonCodeExceededDurationCeiling); rerr != nil {
 			return fmt.Errorf("write ceiling-refusal rendition: %w", rerr)
 		}
-		// Mark the job succeeded (the refusal was recorded); no rendition object.
-		return w.store.CompleteJobNoRendition(ctx, job.ID)
+		return nil
 	}
 
 	// Heartbeat while the transcode runs so a long job's lease is not reclaimed.
@@ -266,13 +274,16 @@ func (w *Worker) process(ctx context.Context, job store.ClaimedJob) error {
 	// Write the rendition to its deterministic key and record it + complete the
 	// job in one transaction.
 	rendKey := renditionKey(job.VaultKey, job.Intent)
+	if err := w.requireLease(ctx, job); err != nil {
+		return err
+	}
 	if err := w.upload(ctx, dstPath, rendKey, contentType(job.Intent)); err != nil {
 		return fmt.Errorf("put rendition: %w", err)
 	}
 	rend.Key = rendKey
 	rend.Mode = string(plate.Public)
 
-	return w.store.CompleteJob(ctx, job.ID, rend)
+	return w.store.CompleteJob(ctx, job.Lease(), rend)
 }
 
 // Authored-rendition ceilings (Tier 2 V4.1, chuck's ruling). An authored detail
@@ -315,20 +326,20 @@ func (w *Worker) processRemux(ctx context.Context, job store.ClaimedJob, work, s
 	if err != nil {
 		// An unprobeable authored file is a refusal, not a crash: the studio gave
 		// us bytes we cannot read as A/V. Record it as an unsupported format.
-		if rerr := w.store.FailedRenditionForCeiling(ctx, job.Asset, job.Intent, plate.ReasonCodeAuthoredCodecUnsupported); rerr != nil {
+		if rerr := w.store.FailedRenditionForCeiling(ctx, job.Lease(), job.Asset, job.Intent, plate.ReasonCodeAuthoredCodecUnsupported); rerr != nil {
 			return fmt.Errorf("write authored-refusal rendition: %w", rerr)
 		}
-		return w.store.CompleteJobNoRendition(ctx, job.ID)
+		return nil
 	}
 
 	// Enforce the authored ceilings. A breach names the single limit broken.
 	if reason, ok := authoredCeilingBreach(job.Intent, pr); !ok {
 		w.log.Info("authored rendition refused",
 			"asset", job.Asset, "intent", job.Intent, "reason", reason)
-		if rerr := w.store.FailedRenditionForCeiling(ctx, job.Asset, job.Intent, reason); rerr != nil {
+		if rerr := w.store.FailedRenditionForCeiling(ctx, job.Lease(), job.Asset, job.Intent, reason); rerr != nil {
 			return fmt.Errorf("write authored-refusal rendition: %w", rerr)
 		}
-		return w.store.CompleteJobNoRendition(ctx, job.ID)
+		return nil
 	}
 
 	// Passed. Remux (stream-copy + faststart) into the rendition object. Short job,
@@ -344,6 +355,9 @@ func (w *Worker) processRemux(ctx context.Context, job store.ClaimedJob, work, s
 	// Record the rendition from the PROBED source facts (the remux is a copy, so
 	// the delivery object's dims/duration/audio equal the source's).
 	rendKey := renditionKey(job.VaultKey, job.Intent)
+	if err := w.requireLease(ctx, job); err != nil {
+		return err
+	}
 	if err := w.upload(ctx, dstPath, rendKey, contentType(job.Intent)); err != nil {
 		return fmt.Errorf("put authored rendition: %w", err)
 	}
@@ -360,7 +374,7 @@ func (w *Worker) processRemux(ctx context.Context, job store.ClaimedJob, work, s
 	}
 	hasAudio := pr.AudioCodec != ""
 	rec.HasAudio = &hasAudio
-	return w.store.CompleteJob(ctx, job.ID, rec)
+	return w.store.CompleteJob(ctx, job.Lease(), rec)
 }
 
 // authoredCeilingBreach checks an authored rendition file against its intent's
@@ -413,6 +427,20 @@ func authoredCeilingBreach(intent plate.Intent, pr probe.Result) (plate.ReasonCo
 		}
 	}
 	return "", true
+}
+
+// requireLease refuses to write a rendition object for a claim that no longer
+// holds its job (superseded by an authored file, or reclaimed): its bytes would
+// overwrite the delivery object the job's current holder writes.
+func (w *Worker) requireLease(ctx context.Context, job store.ClaimedJob) error {
+	held, err := w.store.LeaseHeld(ctx, job.Lease())
+	if err != nil {
+		return fmt.Errorf("check lease: %w", err)
+	}
+	if !held {
+		return fmt.Errorf("job %s before writing its rendition: %w", job.ID, store.ErrLeaseLost)
+	}
+	return nil
 }
 
 func isH264(codec string) bool { return codec == "h264" }

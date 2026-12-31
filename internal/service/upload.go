@@ -81,15 +81,20 @@ func (s *Service) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Reject authoring over an existing READY rendition (409). Replacing a
-		// ready rendition is an explicit delete-then-author. A pending/failed/
-		// not_derived row does NOT block — authoring a declined or failed intent
-		// is the on-demand request the design allows.
-		if status, exists, serr := s.store.RenditionStatusFor(r.Context(), rAsset, plate.Intent(rIntent)); serr != nil {
+		// Reject authoring over an existing READY rendition that was itself
+		// AUTHORED (409): replacing an authored file is an explicit
+		// delete-then-author. A ready rendition Plate DERIVED does not block —
+		// the author's file is a newer decision than Plate's default derivation
+		// (finalize queues a video's poster, so without this a non-skip video
+		// could never get an authored poster). Nor does a pending/failed/
+		// not_derived row: authoring a declined or failed intent is the
+		// on-demand request the design allows. Finalize then SUPERSEDES whatever
+		// job the intent has (EnqueueRemuxJob).
+		if authored, aerr := s.store.RenditionAuthored(r.Context(), rAsset, plate.Intent(rIntent)); aerr != nil {
 			writeError(w, http.StatusInternalServerError, "internal", "could not check rendition state")
 			return
-		} else if exists && status == plate.RenditionStatus("ready") {
-			writeError(w, http.StatusConflict, "rendition_exists", "a ready rendition for this intent already exists; delete it before authoring a replacement")
+		} else if authored {
+			writeError(w, http.StatusConflict, "rendition_exists", "a ready authored rendition for this intent already exists; delete it before authoring a replacement")
 			return
 		}
 
@@ -177,9 +182,10 @@ const imageProbePrefixBytes = 1024 * 1024
 // derivableIntents is the EXPLICIT, closed table of intents a worker derives for
 // each kind — what `skip_derivations` declines, one `not_derived` row each.
 //
-// Every derivable intent gets a row, not just the auto-enqueued `detail`:
-// marking only `detail` would leave `poster` and `loop` absent, and an absent
-// rendition resolves as `pending` — the same lie the status exists to remove.
+// Every derivable intent gets a row, not just the auto-enqueued ones. An absent
+// intent with no job already resolves as `not_derived`, but the rows make the
+// opt-out a stored fact: the asset read lists them, and they survive a later
+// change to what finalize queues by default.
 //
 // IMAGE is deliberately ABSENT, and that is not an omission: image intents are
 // resolved synchronously by imgproxy from the vault original (no worker, no
@@ -192,6 +198,33 @@ const imageProbePrefixBytes = 1024 * 1024
 // `pending` forever.
 var derivableIntents = map[plate.MediaKind][]plate.Intent{
 	plate.Video: {plate.Poster, plate.Loop, plate.Detail},
+	plate.Audio: {plate.Detail},
+}
+
+// derivable reports whether the worker can derive intent for kind — the closed
+// table above. The renditions endpoint refuses any other request.
+func derivable(kind plate.MediaKind, intent plate.Intent) bool {
+	for _, i := range derivableIntents[kind] {
+		if i == intent {
+			return true
+		}
+	}
+	return false
+}
+
+// autoDerivedIntents is what finalize queues for each kind when the upload did
+// NOT set skip_derivations. A video needs its `poster` as much as its `detail`:
+// the poster is the still every image intent of a video (thumbnail, grid,
+// lightbox) is served from, so a video finalized without it would show nothing
+// until a consumer thought to request it. The poster is a seconds-long job and
+// is claimed ahead of the detail transcode (tier 0 in the queue's claim order),
+// so it lands first. `loop` stays on demand: it is an opt-in presentation, and
+// an unrequested loop answers `not_derived`. AUDIO derives only `detail`.
+//
+// Each intent here must also be in derivableIntents, or skip_derivations would
+// leave it unmarked.
+var autoDerivedIntents = map[plate.MediaKind][]plate.Intent{
+	plate.Video: {plate.Detail, plate.Poster},
 	plate.Audio: {plate.Detail},
 }
 
@@ -265,7 +298,9 @@ func (s *Service) handleFinalizeUpload(w http.ResponseWriter, r *http.Request) {
 
 	// AUTHORED RENDITION (Tier 2 V4.1): the staged file landed. Do NOT create an
 	// asset — the target asset already exists. Enqueue a remux job that stream-
-	// copies the staged file into the intent's delivery object. The authored
+	// copies the staged file into the intent's delivery object, superseding any
+	// job the intent already has (queued, running, or finished — see
+	// EnqueueRemuxJob), so the derive finalize queued cannot win over it. The authored
 	// ceilings are enforced IN the job (on the probed staged file), before the
 	// remux writes anything, so a bad file becomes a named terminal refusal rather
 	// than a delivered rendition. The rendition is `pending` until the short job
@@ -327,11 +362,12 @@ func (s *Service) handleFinalizeUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A/V: enqueue the worker to probe + transcode. Enqueue the detail intent as
-	// the default derivation; other intents are requested explicitly later.
+	// A/V: enqueue the worker to probe + transcode: the kind's autoDerivedIntents
+	// (detail, plus poster for a video). Anything else (a video's loop) is
+	// requested explicitly later, and answers `not_derived` until it is.
 	//
 	// UNLESS the upload declined derivation. `skip_derivations` is the only
-	// opt-out of that auto-enqueue: without it the detail job is unavoidable,
+	// opt-out of that auto-enqueue: without it those jobs are unavoidable,
 	// which is wrong for an archive-only original where the bytes are the point
 	// (a document of record). Then, instead of a job, record every derivable
 	// intent terminally as `not_derived` so each one answers honestly rather
@@ -358,11 +394,20 @@ func (s *Service) handleFinalizeUpload(w http.ResponseWriter, r *http.Request) {
 			// A failed re-read is not worth failing the finalize over: the asset
 			// and its marks are already committed, and the caller's next read is
 			// authoritative anyway.
-		} else if _, err := s.store.EnqueueJob(r.Context(), acct, uploadID, plate.Detail); err != nil {
-			// The asset exists; a failed enqueue is recoverable (re-request the
-			// rendition). Do not fail the finalize.
-			writeError(w, http.StatusInternalServerError, "internal", "asset created but enqueue failed")
-			return
+		} else {
+			for _, intent := range autoDerivedIntents[kind] {
+				if _, err := s.store.EnqueueJob(r.Context(), acct, uploadID, intent); err != nil {
+					// The asset exists; a failed enqueue is recoverable (re-request
+					// the rendition, or retry the finalize: both are idempotent).
+					writeError(w, http.StatusInternalServerError, "internal", "asset created but enqueue failed")
+					return
+				}
+			}
+			// As above: the response reflects stored state, so the queued intents
+			// read `pending` in it rather than being absent.
+			if fresh, rerr := s.store.GetAsset(r.Context(), acct, uploadID); rerr == nil {
+				asset = fresh
+			}
 		}
 	}
 

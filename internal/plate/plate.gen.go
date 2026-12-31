@@ -407,11 +407,13 @@ type DeliveryResolution struct {
 	// covers a missing/invalid/expired grant on a `granted` asset.
 	//
 	// `pending` and `not_derived` are the two a caller MUST be able to tell
-	// apart: `pending` means the rendition is coming, so polling is correct;
-	// `not_derived` means it will never exist because the upload asked for no
-	// derivations (`skip_derivations`), so polling would wait forever. That
-	// distinction is the whole reason `not_derived` is a member here and not
-	// folded into `pending` or `failed` — see RenditionStatus.
+	// apart: `pending` means the rendition is coming (a job for it is queued
+	// or running), so polling is correct; `not_derived` means nothing will
+	// produce it on its own — the upload asked for no derivations
+	// (`skip_derivations`), or the intent is not one finalize queues and
+	// nobody requested it — so polling would wait forever. That distinction is
+	// the whole reason `not_derived` is a member here and not folded into
+	// `pending` or `failed` — see RenditionStatus.
 	//
 	// `deleted` means the asset is marked deleted and is no longer served.
 	// The two-step delete is about the BYTES — the sweep reclaims them later —
@@ -607,11 +609,13 @@ type Job struct {
 	// covers a missing/invalid/expired grant on a `granted` asset.
 	//
 	// `pending` and `not_derived` are the two a caller MUST be able to tell
-	// apart: `pending` means the rendition is coming, so polling is correct;
-	// `not_derived` means it will never exist because the upload asked for no
-	// derivations (`skip_derivations`), so polling would wait forever. That
-	// distinction is the whole reason `not_derived` is a member here and not
-	// folded into `pending` or `failed` — see RenditionStatus.
+	// apart: `pending` means the rendition is coming (a job for it is queued
+	// or running), so polling is correct; `not_derived` means nothing will
+	// produce it on its own — the upload asked for no derivations
+	// (`skip_derivations`), or the intent is not one finalize queues and
+	// nobody requested it — so polling would wait forever. That distinction is
+	// the whole reason `not_derived` is a member here and not folded into
+	// `pending` or `failed` — see RenditionStatus.
 	//
 	// `deleted` means the asset is marked deleted and is no longer served.
 	// The two-step delete is about the BYTES — the sweep reclaims them later —
@@ -639,11 +643,13 @@ type MediaKind string
 // covers a missing/invalid/expired grant on a `granted` asset.
 //
 // `pending` and `not_derived` are the two a caller MUST be able to tell
-// apart: `pending` means the rendition is coming, so polling is correct;
-// `not_derived` means it will never exist because the upload asked for no
-// derivations (`skip_derivations`), so polling would wait forever. That
-// distinction is the whole reason `not_derived` is a member here and not
-// folded into `pending` or `failed` — see RenditionStatus.
+// apart: `pending` means the rendition is coming (a job for it is queued
+// or running), so polling is correct; `not_derived` means nothing will
+// produce it on its own — the upload asked for no derivations
+// (`skip_derivations`), or the intent is not one finalize queues and
+// nobody requested it — so polling would wait forever. That distinction is
+// the whole reason `not_derived` is a member here and not folded into
+// `pending` or `failed` — see RenditionStatus.
 //
 // `deleted` means the asset is marked deleted and is no longer served.
 // The two-step delete is about the BYTES — the sweep reclaims them later —
@@ -682,11 +688,13 @@ type Rendition struct {
 	// covers a missing/invalid/expired grant on a `granted` asset.
 	//
 	// `pending` and `not_derived` are the two a caller MUST be able to tell
-	// apart: `pending` means the rendition is coming, so polling is correct;
-	// `not_derived` means it will never exist because the upload asked for no
-	// derivations (`skip_derivations`), so polling would wait forever. That
-	// distinction is the whole reason `not_derived` is a member here and not
-	// folded into `pending` or `failed` — see RenditionStatus.
+	// apart: `pending` means the rendition is coming (a job for it is queued
+	// or running), so polling is correct; `not_derived` means nothing will
+	// produce it on its own — the upload asked for no derivations
+	// (`skip_derivations`), or the intent is not one finalize queues and
+	// nobody requested it — so polling would wait forever. That distinction is
+	// the whole reason `not_derived` is a member here and not folded into
+	// `pending` or `failed` — see RenditionStatus.
 	//
 	// `deleted` means the asset is marked deleted and is no longer served.
 	// The two-step delete is about the BYTES — the sweep reclaims them later —
@@ -697,15 +705,21 @@ type Rendition struct {
 	// `deleted_at`, so the two endpoints would contradict each other).
 	Reason *ReasonCode `json:"reason,omitempty"`
 
-	// Status What this rendition row IS. Closed enum.
+	// Status What this rendition IS. Closed enum. The asset read reflects the job
+	// queue as well as the stored rows: an intent whose job is queued or
+	// running reads `pending` (even before any row exists), and one whose job
+	// failed after its retries reads `failed` with reason `failed`.
 	//
 	// - `ready`        derived and browser-reachable.
-	// - `pending`      not derived yet; the worker will produce it.
+	// - `pending`      not derived yet; a job for it is queued or running, so
+	//                  the worker will produce it.
 	// - `failed`       we TRIED and it did not work, or a ceiling was breached
 	//                  (the honest refusal) — `reason` carries which.
 	// - `not_derived`  nobody asked. The upload set `skip_derivations`, so
 	//                  this intent was never enqueued and nothing will derive
-	//                  it automatically. `reason` stays NULL: the status
+	//                  it automatically. (Delivery gives the same answer for an
+	//                  intent with no rendition and no job at all.) `reason`
+	//                  stays NULL: the status
 	//                  already says everything, and inventing a reason to
 	//                  pair with it would carry no information.
 	//                  Terminal for the AUTOMATIC path only — an explicit
@@ -720,9 +734,10 @@ type Rendition struct {
 	//
 	// EXTENSION RULE: a new terminal state is a new enum member here plus an
 	// explicit case in the delivery resolver — NEVER a sentinel in `reason`.
-	// The resolver's status switch has a `default` arm, so an unhandled member
-	// silently resolves as `pending` (a lie to a poller) rather than failing to
-	// compile. Adding a member without its case is the bug this rule prevents.
+	// The resolver's status switch has a `default` arm (it answers
+	// `not_derived`, never `pending`), so an unhandled member resolves to a
+	// generic answer rather than failing to compile. Adding a member without
+	// its case is the bug this rule prevents.
 	Status RenditionStatus `json:"status"`
 	Width  *int32          `json:"width,omitempty"`
 }
@@ -742,11 +757,13 @@ type RenditionRefusal struct {
 	// covers a missing/invalid/expired grant on a `granted` asset.
 	//
 	// `pending` and `not_derived` are the two a caller MUST be able to tell
-	// apart: `pending` means the rendition is coming, so polling is correct;
-	// `not_derived` means it will never exist because the upload asked for no
-	// derivations (`skip_derivations`), so polling would wait forever. That
-	// distinction is the whole reason `not_derived` is a member here and not
-	// folded into `pending` or `failed` — see RenditionStatus.
+	// apart: `pending` means the rendition is coming (a job for it is queued
+	// or running), so polling is correct; `not_derived` means nothing will
+	// produce it on its own — the upload asked for no derivations
+	// (`skip_derivations`), or the intent is not one finalize queues and
+	// nobody requested it — so polling would wait forever. That distinction is
+	// the whole reason `not_derived` is a member here and not folded into
+	// `pending` or `failed` — see RenditionStatus.
 	//
 	// `deleted` means the asset is marked deleted and is no longer served.
 	// The two-step delete is about the BYTES — the sweep reclaims them later —
@@ -768,15 +785,21 @@ type RenditionRequest struct {
 	Intent Intent `json:"intent"`
 }
 
-// RenditionStatus What this rendition row IS. Closed enum.
+// RenditionStatus What this rendition IS. Closed enum. The asset read reflects the job
+// queue as well as the stored rows: an intent whose job is queued or
+// running reads `pending` (even before any row exists), and one whose job
+// failed after its retries reads `failed` with reason `failed`.
 //
 //   - `ready`        derived and browser-reachable.
-//   - `pending`      not derived yet; the worker will produce it.
+//   - `pending`      not derived yet; a job for it is queued or running, so
+//     the worker will produce it.
 //   - `failed`       we TRIED and it did not work, or a ceiling was breached
 //     (the honest refusal) — `reason` carries which.
 //   - `not_derived`  nobody asked. The upload set `skip_derivations`, so
 //     this intent was never enqueued and nothing will derive
-//     it automatically. `reason` stays NULL: the status
+//     it automatically. (Delivery gives the same answer for an
+//     intent with no rendition and no job at all.) `reason`
+//     stays NULL: the status
 //     already says everything, and inventing a reason to
 //     pair with it would carry no information.
 //     Terminal for the AUTOMATIC path only — an explicit
@@ -791,9 +814,10 @@ type RenditionRequest struct {
 //
 // EXTENSION RULE: a new terminal state is a new enum member here plus an
 // explicit case in the delivery resolver — NEVER a sentinel in `reason`.
-// The resolver's status switch has a `default` arm, so an unhandled member
-// silently resolves as `pending` (a lie to a poller) rather than failing to
-// compile. Adding a member without its case is the bug this rule prevents.
+// The resolver's status switch has a `default` arm (it answers
+// `not_derived`, never `pending`), so an unhandled member resolves to a
+// generic answer rather than failing to compile. Adding a member without
+// its case is the bug this rule prevents.
 type RenditionStatus string
 
 // UploadId defines model for UploadId.
@@ -820,26 +844,31 @@ type UploadRequest struct {
 	// `ready` rendition. Zero transcode. A ceiling breach fails with a
 	// naming reason (authored_codec_unsupported / authored_resolution_
 	// exceeded / authored_bitrate_exceeded / authored_loop_too_long /
-	// authored_too_large). An intent that already has a `ready` rendition
-	// is rejected 409 — replace is an explicit delete-then-author.
+	// authored_too_large). The authored file SUPERSEDES any job the
+	// intent already has (queued, running or finished), so a derivation
+	// in flight never lands over it. A `ready` rendition Plate DERIVED is
+	// replaced (it keeps serving until the authored one is ready); a
+	// `ready` rendition that was itself AUTHORED is rejected 409 —
+	// replacing it is an explicit delete-then-author.
 	Rendition *AuthoredRenditionBinding `json:"rendition,omitempty"`
 
 	// SizeBytes Exact declared byte size. Bound into the presigned PUT's signature as the exact content-length — the object must be exactly this many bytes (a presigned PUT signs an exact length, not a range).
 	SizeBytes int64 `json:"size_bytes"`
 
 	// SkipDerivations Vault the original WITHOUT deriving anything from it. Additive and
-	// optional: omit it (the default) and finalize behaves exactly as
-	// before, auto-enqueuing `detail` for audio/video.
+	// optional: omit it (the default) and finalize auto-enqueues its
+	// default derivations: `detail` for audio, `detail` and `poster` for
+	// video.
 	//
 	// Set it when the bytes are the point and no derivative is wanted — a
 	// document of record, archive-only video. finalize then enqueues no
 	// job and records EVERY derivable intent for the asset's kind as
 	// RenditionStatus `not_derived`, so each one answers honestly: a
 	// delivery call gets `delivery: null` + reason `not_derived` rather
-	// than `pending`. Marking only the auto-enqueued intent would leave the
-	// others absent, and absent still reads as `pending` — the same lie in
-	// a different place. Without this flag the auto-enqueued `detail` is
-	// unavoidable: there is no other opt-out.
+	// than `pending`. Every derivable intent is marked, not only the
+	// auto-enqueued ones, so the opt-out is a stored fact the asset read
+	// lists. Without this flag the auto-enqueued jobs are unavoidable:
+	// there is no other opt-out.
 	//
 	// TERMINAL FOR THE AUTOMATIC PATH, REQUESTABLE ON DEMAND. Nothing will
 	// ever derive these on its own — that is what `not_derived` promises.

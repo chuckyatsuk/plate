@@ -71,7 +71,7 @@ func TestQueue_CompleteWritesReadyRendition(t *testing.T) {
 
 	w, h := int32(1920), int32(1080)
 	audio := true
-	if err := st.CompleteJob(ctx, c.ID, store.RenditionRecord{
+	if err := st.CompleteJob(ctx, c.Lease(), store.RenditionRecord{
 		Key: c.VaultKey + "/detail", Mode: string(plate.Public),
 		Width: &w, Height: &h, HasAudio: &audio,
 	}); err != nil {
@@ -219,7 +219,7 @@ func TestQueue_FailRetriesThenFails(t *testing.T) {
 	}
 
 	// maxAttempts=1 and this is attempt 1 → not below the ceiling → marked failed.
-	if err := st.FailJob(ctx, c.ID, 1, plate.ReasonCodeFailed, "boom"); err != nil {
+	if err := st.FailJob(ctx, c.Lease(), 1, plate.ReasonCodeFailed, "boom"); err != nil {
 		t.Fatalf("fail: %v", err)
 	}
 
